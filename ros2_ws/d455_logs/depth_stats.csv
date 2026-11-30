@@ -1,0 +1,1 @@
+frame_id,timestamp,valid_pixels,invalid_pixels,valid_ratio,depth_min_m,depth_max_m,depth_mean_m,depth_std_m
