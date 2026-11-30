@@ -34,6 +34,9 @@ class LandmarkMeasurement:
     position_camera:  np.ndarray | None       # (X, Y, Z), camera frame
     track_age:        int
     confidence:       float                   # 0..1, see LandmarkManager._estimate_quality
+    position_body:    np.ndarray | None = None  # (X, Y, Z) in the IMU/body frame
+                                              # (= R_bc @ position_camera + t_bc);
+                                              # this is what the observer uses
 
 
 @dataclass

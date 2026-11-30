@@ -21,7 +21,10 @@ class Observer:
     """
 
     def __init__(self, kR: float = 2.0, kv: float = 2.0,
-                 kx: float = 1.0, kp: float = 4.0):
+                 kx: float = 1.0, kp: float = 4.0,
+                 outlier_gate_m: float | None = 0.3,
+                 outlier_gate_median_factor: float = 3.0,
+                 max_landmarks: int | None = None):
         """
         Gains as used in the paper's own simulation (Section 5):
         kv=2.0, kx=1.0, kp=4.0, kR=2.0. Required: kR>0, kv>0, kp>0,
@@ -35,6 +38,18 @@ class Observer:
         self.kv = kv
         self.kx = kx
         self.kp = kp
+
+        # FIX (Nov 2026): outlier rejection. A landmark is left out of the
+        # correction this frame if |residual| > max(outlier_gate_m,
+        # factor * median residual). The median term means a genuinely large
+        # STATE error (all residuals large) is never gated away, so this does
+        # not block recovery the way Huber saturation did on EuRoC.
+        # None disables (= paper form).
+        self.outlier_gate_m = outlier_gate_m
+        self.outlier_gate_median_factor = outlier_gate_median_factor
+        self.max_landmarks = max_landmarks     # optional cap: keep the oldest tracks
+        self.print_every = 30                  # console summary every N frames (0 = never)
+        self.attitude_substep_rule = False     # True: also include kR*sum|p_i-x| (tested: no accuracy change, slower)
 
         self._prev_frame_t = None   # for dt between frames
         self._dt_history = []       # recent frame dt's, to flag outliers
@@ -61,6 +76,10 @@ class Observer:
             'dP_mean':         [],   # mean |p_i_new - p_i_old| over corrected landmarks
             'x':               [],   # (3,) estimated position, for trajectory plot
             'v_norm':          [],
+            'num_rejected':    [],   # residual-gated outliers this frame
+            'imu_large_gaps':  [],   # cumulative propagator counters
+            'imu_out_of_order': [],
+            'R':               [],   # (3,3) attitude, for roll/pitch/yaw plots
         }
 
     def process(self, frame):
@@ -80,7 +99,7 @@ class Observer:
             self._dt_history.append(dt)
             if len(self._dt_history) > 5:
                 recent_median = np.median(self._dt_history[-30:])
-                if dt > 3.0 * recent_median:
+                if dt > 3.0 * recent_median and self.print_every:
                     print(f"[Observer] WARNING: frame dt={dt:.4f}s is "
                           f">3x the recent median ({recent_median:.4f}s) "
                           f"— likely a dropped/stalled frame at "
@@ -95,6 +114,7 @@ class Observer:
             self._initialize_new_landmarks(frame)
             # 3. Compute residuals for known landmarks
             residuals = self._compute_landmark_residuals(frame)
+        residuals, num_rejected = self._gate_outliers(residuals)
 
         residual_mean = residual_median = residual_max = float('nan')
         if residuals:
@@ -131,12 +151,18 @@ class Observer:
         d['dP_mean'].append(correction_diag['dP_mean'] if correction_diag else float('nan'))
         d['x'].append(self.state.x.copy())
         d['v_norm'].append(float(np.linalg.norm(self.state.v)))
+        d['num_rejected'].append(num_rejected)
+        d['imu_large_gaps'].append(self.propagator.n_large_gaps)
+        d['imu_out_of_order'].append(self.propagator.n_out_of_order)
+        d['R'].append(self.state.R.copy())
 
-        print(f"Map size: {len(self.state.landmarks)} | "
-              f"Landmarks: {len(residuals)} | "
-              f"mean residual: {residual_mean:.5f} m | "
-              f"median: {residual_median:.5f} m | "
-              f"max: {residual_max:.5f} m")
+        self._n_frames = getattr(self, '_n_frames', 0) + 1
+        if self.print_every and self._n_frames % self.print_every == 0:
+          print(f"Map size: {len(self.state.landmarks)} | "
+                f"Landmarks: {len(residuals)} (rejected {num_rejected}) | "
+                f"mean residual: {residual_mean:.5f} m | "
+                f"median: {residual_median:.5f} m | "
+                f"max: {residual_max:.5f} m")
 
         return self.state
 
@@ -166,9 +192,9 @@ class Observer:
             if landmark_id in self.state.landmarks:
                 continue
 
-            p_camera = np.asarray(landmark.position_camera, dtype=np.float64)
+            p_camera = self._body_measurement(landmark)
 
-            # Assuming camera frame == IMU/body frame
+            # body (IMU) frame measurement -> world
             p_world = (x + R @ p_camera)
 
             self.state.landmarks[landmark_id] = p_world.copy()      # persistent world-frame landmark positions
@@ -192,7 +218,7 @@ class Observer:
 
             p_world = self.state.landmarks[landmark_id]
 
-            p_camera_measured = np.asarray(landmark.position_camera, dtype=np.float64)
+            p_camera_measured = self._body_measurement(landmark)
 
             # Predict where this world landmark should appear
             # in the current camera frame
@@ -211,6 +237,30 @@ class Observer:
             )
 
         return residuals
+
+    @staticmethod
+    def _body_measurement(landmark):
+        # FIX (Nov 2026): y_i must be in the IMU (body) frame. The node now
+        # fills position_body = R_bc @ p_cam + t_bc using the camera->IMU
+        # extrinsic from TF; fall back to the camera frame if it is absent.
+        pb = getattr(landmark, 'position_body', None)
+        src = pb if pb is not None else landmark.position_camera
+        return np.asarray(src, dtype=np.float64)
+
+    def _gate_outliers(self, residuals):
+        """Returns (kept_residuals, n_rejected_by_gate)."""
+        if not residuals:
+            return residuals, 0
+        if self.outlier_gate_m is not None and len(residuals) >= 5:
+            norms = np.array([np.linalg.norm(r[3]) for r in residuals])
+            thr = max(self.outlier_gate_m, self.outlier_gate_median_factor * float(np.median(norms)))
+            kept = [r for r, n in zip(residuals, norms) if n <= thr]
+        else:
+            kept = residuals
+        n_rej = len(residuals) - len(kept)
+        if self.max_landmarks is not None and len(kept) > self.max_landmarks:
+            kept = kept[:self.max_landmarks]          # oldest tracks first
+        return kept, n_rej
 
     # Sub-stepping safety margin for the correction integration (see
     # docstring below). Keep dt_sub * |dominant_pole| well under the
@@ -256,8 +306,13 @@ class Observer:
         if n == 0:
             return None
 
-        e3 = np.array([0.0, 0.0, 1.0])
+        # FIX (Nov 2026): e3 must be the direction gravity POINTS in the world
+        # frame (the paper's e3, NED z-down). Our world is z-up with gravity
+        # [0,0,-9.81], so e3 = [0,0,-1]. The old hard-coded +z had the opposite
+        # sign to g_vec, which drives the attitude to the upside-down
+        # equilibrium (~172-180 deg in simulation), same bug as observer_v2.
         g_vec = self.propagator.gravity   # == g*e3 in the paper's sign convention
+        e3 = g_vec / np.linalg.norm(g_vec)
 
         lm_ids = [lm_id for lm_id, _, _, _ in residuals]
         Y = np.array([p_meas for _, p_meas, _, _ in residuals])   # (n,3), fixed y_i
@@ -265,13 +320,28 @@ class Observer:
         vZ = (self.kp + n * self.kx) / (n * self.kv) * g_vec
         xZ = (1.0 / (n * self.kv)) * g_vec
 
-        dominant_pole = max(self.kp, self.kp + n * self.kx)
+        # FIX (Nov 2026): the attitude loop also has to be inside the Euler
+        # stability region. Its gain is ~ kR * sum_i |p_i - x| (grows with the
+        # number AND distance of landmarks); with ~400 landmarks at ~3 m the old
+        # rule (kp + n*kx only) put each sub-step near the stability limit and
+        # gave ~12 deg attitude kicks in simulation.
+        lever = float(np.sum(np.linalg.norm(
+            np.array([self.state.landmarks[i] for i in lm_ids]) - self.state.x, axis=1)))
+        dominant_pole = max(self.kp, self.kp + n * self.kx,
+                            self.kR * lever if self.attitude_substep_rule else 0.0)
         num_substeps = int(np.ceil(dt * dominant_pole / self._CORRECTION_STABILITY_SAFETY))
         num_substeps = max(1, min(num_substeps, self._CORRECTION_MAX_SUBSTEPS))
         # num_substeps = max(1, num_substeps)  
         dt_sub = dt / num_substeps
 
         P = np.array([self.state.landmarks[i] for i in lm_ids])   # (n,3)
+        # FIX (Nov 2026): landmarks in the map but not seen this frame must get
+        # the same rotation term (Omega_x p_i) as everything else, otherwise
+        # they become inconsistent with x and give a jump when re-identified.
+        lm_set = set(lm_ids)
+        dorm_ids = [i for i in self.state.landmarks if i not in lm_set]
+        P_dorm = (np.array([self.state.landmarks[i] for i in dorm_ids])
+                  if dorm_ids else np.zeros((0, 3)))
 
         # --- snapshot "before" state for diagnostics ---
         R_before = self.state.R.copy()
@@ -291,7 +361,9 @@ class Observer:
 
             Omega_delta = self.kR * (skew(e3) @ S)
             Omega_delta_x = skew(Omega_delta)
-            last_omega_delta_norm = float(np.linalg.norm(Omega_delta))
+            # FIX: report the LARGEST |Omega| within the frame (the last sub-step
+            # value is ~0 because the frame's error has already been corrected)
+            last_omega_delta_norm = max(last_omega_delta_norm, float(np.linalg.norm(Omega_delta)))
 
             self.state.R = so3_exp(Omega_delta * dt_sub) @ R
             self.state.R = project_to_so3(self.state.R)
@@ -305,9 +377,13 @@ class Observer:
 
             # p_i <- p_i + dt_sub * (kp * r_i + Omega_delta_x @ p_i), vectorized
             P = P + dt_sub * (self.kp * r_all + P @ Omega_delta_x.T)
+            if len(P_dorm):
+                P_dorm = P_dorm + dt_sub * (P_dorm @ Omega_delta_x.T)
 
         for idx, lm_id in enumerate(lm_ids):
             self.state.landmarks[lm_id] = P[idx]
+        for idx, lm_id in enumerate(dorm_ids):
+            self.state.landmarks[lm_id] = P_dorm[idx]
 
         # --- diagnostics ---
         rotation_delta = R_before.T @ self.state.R

@@ -29,25 +29,99 @@ class Propagator:
         self.accel_bias = np.zeros(3)
         self.gyro_bias = np.zeros(3, dtype=np.float64)
 
+    # FIX (Nov 2026): the old propagate() rebuilt the gyro/accel timeline from
+    # scratch inside every camera frame. That (a) never integrated the interval
+    # between the last IMU sample of one frame and the first of the next, and
+    # (b) dropped every gyro sample that came before the first ACCEL sample of
+    # the frame (accel is only ~63 Hz, so often half the frame). In simulation
+    # this lost ~30 deg of attitude in 7 s with IMU only. The new version keeps
+    # one continuous timeline across frames: it remembers the latest gyro,
+    # accel and time, and integrates (ZOH) from there up to the frame time.
+    MAX_IMU_GAP = 0.1   # s; a larger gap is not integrated (and is counted)
+    init_seconds = 3.0            # stationary window for gravity + bias
+    STILL_GYRO_STD = 0.01         # rad/s  (D455 at rest: ~0.002)
+    STILL_ACCEL_NORM_STD = 0.1    # m/s^2  (D455 at rest: ~0.008)
+
     def propagate(self, state: ObserverState, frame: FrameMeasurement):
-        '''Propagate the observer state forward in time using the IMU samples from the frame measurement.'''
-        if not frame.accel_samples:
-            return
-        
+        '''Propagate the observer state from the last IMU time up to frame.timestamp.'''
+        samples = sorted(
+            [(t, 0, g) for t, g in frame.gyro_samples] +
+            [(t, 1, a) for t, a in frame.accel_samples],
+            key=lambda s: s[0])
+
         if not self.initialized:
             self.init_accel_samples.extend(frame.accel_samples)
             self.init_gyro_samples.extend(frame.gyro_samples)
-            # if len(self.init_accel_samples) < 100:
-            #     return
-            if (len(self.init_accel_samples) < 100 or len(self.init_gyro_samples) < 100):
+            for t, kind, val in samples:          # keep latest values for a seamless start
+                self._remember(t, kind, val)
+            # FIX (round 3): time-based window (default 3 s instead of ~1 s) and a
+            # stillness check that RESTARTS collection if the camera moved.
+            # The gyro bias estimated here is never updated later, and any error
+            # in its vertical component becomes yaw drift (unobservable).
+            if (len(self.init_accel_samples) < 20 or len(self.init_gyro_samples) < 20):
                 return
-
+            span = min(self.init_accel_samples[-1][0] - self.init_accel_samples[0][0],
+                       self.init_gyro_samples[-1][0] - self.init_gyro_samples[0][0])
+            if span < self.init_seconds:
+                return
+            g_std = np.array([g for _, g in self.init_gyro_samples]).std(axis=0).max()
+            a_std = np.linalg.norm(np.array([a for _, a in self.init_accel_samples]), axis=1).std()
+            if g_std > self.STILL_GYRO_STD or a_std > self.STILL_ACCEL_NORM_STD:
+                print(f"[init] camera moved during initialisation (gyro std {g_std:.4f} rad/s, "
+                      f"|a| std {a_std:.3f}); restarting - keep it still")
+                self.init_accel_samples, self.init_gyro_samples = [], []
+                return
             self.initialize_from_stationary(state, self.init_accel_samples, self.init_gyro_samples)
             self.initialized = True
-            print("Observer orientation initialized from gravity")
             print("Observer initialized from stationary IMU samples")
-            
             return   # Skip propagation during initialization
+
+        # integrate to every sample time, then to the frame time itself
+        for t, kind, val in samples + [(frame.timestamp, 2, None)]:
+            self._integrate_to(state, t)
+            self._remember(t, kind, val)
+
+    # continuous-timeline state (survives across frames)
+    _last_t = None
+    _last_gyro = None
+    _last_accel = None
+    n_large_gaps = 0
+    n_out_of_order = 0
+
+    def _remember(self, t, kind, val):
+        if kind == 0:
+            self._last_gyro = np.asarray(val, dtype=np.float64)
+        elif kind == 1:
+            self._last_accel = np.asarray(val, dtype=np.float64)
+        if self._last_t is None or t > self._last_t:
+            self._last_t = t
+
+    def _integrate_to(self, state, t):
+        if self._last_t is None or self._last_gyro is None or self._last_accel is None:
+            return
+        dt = t - self._last_t
+        if dt <= 0.0:
+            if dt < 0.0:
+                self.n_out_of_order += 1     # late sample: already integrated past it
+            return
+        if dt > self.MAX_IMU_GAP:
+            self.n_large_gaps += 1
+            print(f"[Propagator] WARNING: IMU gap of {dt*1e3:.1f} ms not integrated "
+                  f"(total {self.n_large_gaps})")
+            return
+        corrected_gyro = self._last_gyro - self.gyro_bias
+        corrected_accel = self._last_accel - self.accel_bias
+        a_world = state.R @ corrected_accel + self.gravity
+        state.x += state.v * dt + 0.5 * a_world * dt * dt
+        state.v += a_world * dt
+        state.R = project_to_so3(state.R @ so3_exp(corrected_gyro * dt))
+
+    def propagate_old_unused(self, state: ObserverState, frame: FrameMeasurement):
+        '''OLD version, kept for reference only (see FIX note above).'''
+        if not frame.accel_samples:
+            return
+        if not self.initialized:
+            return
         
         # print(f'state.R: {state.R}')
         
@@ -207,6 +281,13 @@ class Propagator:
         
         self.gyro_bias = np.mean(gyro_values, axis=0)
         
+        acc_norm = np.linalg.norm(accel_values, axis=1)
+        gyro_std = gyro_values.std(axis=0)
+        print(f"[init] |accel| mean {acc_norm.mean():.3f} std {acc_norm.std():.3f} m/s^2, "
+              f"gyro std {np.array2string(gyro_std, precision=4)} rad/s")
+        if acc_norm.std() > 0.3 or gyro_std.max() > 0.05:
+            print("[init] WARNING: camera was NOT still during initialisation -> "
+                  "roll/pitch and gyro bias will be wrong. Restart with the camera at rest.")
         print("Mean accel:", mean_accel)
         print("Expected accel:", expected_accel)
         print("Estimated accel bias:", self.accel_bias)

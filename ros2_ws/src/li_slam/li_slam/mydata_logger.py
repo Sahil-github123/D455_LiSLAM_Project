@@ -72,7 +72,7 @@ class DataLogger:
         self._files: dict = {}
         for name, cols in _COLS.items():
             path = os.path.join(log_dir, f"{name}.csv")
-            fh   = open(path, "w", newline="", buffering=1)   # line-buffered
+            fh   = open(path, "w", newline="")   # FIX: was line-buffered (a disk flush per row, per frame)
             w    = csv.writer(fh)
             w.writerow(cols)
             self._files[name] = (fh, w)
@@ -149,6 +149,8 @@ class DataLogger:
         """
         w = self._w("landmarks")
         for lm in landmark_manager.landmarks.values():
+            if not lm.tracked:      # FIX: dormant landmarks (up to 60 s of them) were re-logged every frame
+                continue
             if lm.position_camera is not None:
                 cx, cy, cz = (f"{lm.position_camera[0]:.6f}",
                                f"{lm.position_camera[1]:.6f}",

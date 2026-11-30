@@ -21,8 +21,14 @@ def vee(S: np.ndarray) -> np.ndarray:
     ], dtype=np.float64)
     
 def so3_exp(w: np.ndarray) -> np.ndarray:
-    '''R³ → SO(3)'''
-    return expm(skew(w))
+    '''R³ → SO(3), exact (Rodrigues). FIX (Nov 2026): was scipy expm, which is
+    a general matrix exponential and ~20x slower; called for every IMU sample.'''
+    w = np.asarray(w, dtype=np.float64)
+    th = float(np.sqrt(w @ w))
+    if th < 1e-10:
+        return np.eye(3) + skew(w)
+    K = skew(w / th)
+    return np.eye(3) + np.sin(th) * K + (1.0 - np.cos(th)) * (K @ K)
 
 def so3_log(R: np.ndarray) -> np.ndarray:
     '''SO(3) → R³'''

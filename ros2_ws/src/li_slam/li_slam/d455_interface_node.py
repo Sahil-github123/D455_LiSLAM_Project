@@ -1,410 +1,243 @@
 #!/usr/bin/env python3
 """
-d455_interface_node.py
+d455_interface_node.py  (rewritten Nov 2026)
 ────────────────────────
-ROS2 frontend node. Owns ONLY:
-  - subscriptions / message conversion
-  - the KLT tracking loop
-  - calling into LandmarkManager (landmark_manager.py) for identity/depth
-  - calling into IMUBuffer (imu_buffer.py) for IMU windowing
-  - visualisation
-  - assembling FrameMeasurement (Phase 6) and handing it off
+Thin ROS 2 wrapper around li_slam/pipeline.py (SlamPipeline). All tracking,
+depth, IMU and observer logic lives in the pipeline, so this node and
+tools/run_bag_offline.py run identical code.
 
-No SLAM math lives here. No observer math lives here (that's
-observer/observer_state.py, observer/observer_propagation.py, etc. —
-Phase 7+, intentionally a separate package so the frontend never imports
-anything observer-related and vice versa).
+Why the rewrite (what went wrong in the first hardware runs)
+  * Depth starvation: colour and depth callbacks shared one mutually-exclusive
+    callback group; the colour callback was always ready, so the depth callback
+    almost never ran ("closest depth dt = -10.7 s"); hence ~0 active landmarks.
+    -> colour+depth now arrive as ONE synchronised pair (message_filters).
+  * Slow callback blocked everything (IMU gaps of 0.1-2 s, frame dt up to 5 s).
+    -> callbacks only store data; a worker thread processes the NEWEST pair and
+       skips older ones (counted), so lag can never build up.
+  * IMUBuffer was not thread-safe -> now locked.
+  * rclpy.shutdown() called twice on Ctrl-C -> guarded.
 """
-
+import threading
 import time
 import numpy as np
 import cv2
 
 import rclpy
+import rclpy.executors
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from sensor_msgs.msg import Image, Imu, CameraInfo
 from cv_bridge import CvBridge
+import message_filters
+import tf2_ros
 
-from li_slam.landmark_manager import LandmarkManager, CameraIntrinsics
-from li_slam.imu_buffer import IMUBuffer
-from li_slam.frame_measurement import FrameMeasurement, LandmarkMeasurement
-# from li_slam.pandas_logger import PandasLogger
-from li_slam.mydata_logger import DataLogger
-from li_slam.observer.observer import Observer
+from li_slam.pipeline import SlamPipeline
+from li_slam.live_viz import LiveVisualizer
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# ROS2 Node
-# ──────────────────────────────────────────────────────────────────────────────
+def _stamp(h):
+    return h.stamp.sec + h.stamp.nanosec * 1e-9
+
+
+def _quat_to_R(x, y, z, w):
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
 
 class D455Interface(Node):
-    """
-    Per-frame pipeline:
-      1. KLT-propagate all currently-tracked landmarks (cheap, every frame).
-      2. If tracked count dips below threshold, masked ORB redetect +
-         LandmarkManager re-identification/creation (rare, bounded cost).
-      3. Stamp every tracked landmark with depth + 3D position
-         (LandmarkManager.update_depth).
-      4. Extract the IMU samples that arrived since the last frame
-         (IMUBuffer.extract_window).
-      5. Assemble a FrameMeasurement and hand it to the observer-facing
-         callback (currently just logged; Phase 7+ will consume it).
-      6. Visualise.
-    """
-
-    MIN_TRACKED_FEATURES = 400      # redetect when active landmarks fall below this
-    EXCLUSION_RADIUS      = 10      # px — mask radius around tracked points
-
     def __init__(self):
         super().__init__('d455_interface')
+        P = self.declare_parameter
+        log_dir = P('log_dir', 'd455_logs').value
+        gains = P('gains', [2.0, 2.0, 1.0, 4.0]).value
+        gate = P('outlier_gate_m', 0.3).value
+        max_lm = P('max_landmarks', 0).value
+        self._show = P('show_windows', False).value
+        self._slop = P('sync_slop', 0.02).value
+        self._imu_frame = P('imu_frame', '').value or None
+        self._fallback = P('cam_to_imu_fallback', 'identity').value
+        init_seconds = P('init_seconds', 3.0).value
+        world_frame = P('world_frame', 'li_slam_world').value
+        self._link_frame = P('camera_link_frame', 'camera_link').value
+        self._attach_tree = P('attach_camera_tree', True).value   # TF world -> camera_link
 
-        self._bridge  = CvBridge()
-        self._orb     = cv2.ORB_create(nfeatures=500)
-        self._lm_mgr  = LandmarkManager()
-        self._imu_buf = IMUBuffer()
-        self._observer = Observer()
+        self.pipe = SlamPipeline(log_dir=log_dir,
+                                 min_tracked=P('min_tracked', 200).value,
+                                 orb_features=P('orb_features', 500).value,
+                                 gains=gains, outlier_gate_m=(gate if gate > 0 else None),
+                                 max_landmarks=(max_lm if max_lm > 0 else None),
+                                 log_landmarks=P('log_landmarks', False).value,
+                                 stale_timeout=P('stale_timeout', 10.0).value)
+        self.pipe.observer.propagator.init_seconds = init_seconds
+        self._bridge = CvBridge()
+        self._viz = LiveVisualizer(self, world_frame=world_frame)
+        self._tf_buffer = tf2_ros.Buffer()
+        self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
 
-        # Optical flow state
-        self._prev_gray:   np.ndarray | None = None
-        self._prev_points: np.ndarray | None = None   # (N,1,2) float32
-        self._prev_ids:    list = []
-        self._prev_image_time: float | None = None
+        # newest synchronised (colour, depth) pair, handed to the worker
+        self._lock = threading.Lock()
+        self._pending = None
+        self._event = threading.Event()
+        self._running = True
+        self.n_pairs = self.n_skipped = self.n_processed = 0
+        self._last_report = time.time()
 
-        # Latest depth frame, kept but not processed until needed
-        # (Phase 2.1 — store, don't block on it)
-        self._latest_depth: np.ndarray | None = None
+        imu_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                             history=HistoryPolicy.KEEP_LAST, depth=500)
+        self.create_subscription(Imu, '/camera/camera/gyro/sample', self._gyro_cb, imu_qos)
+        self.create_subscription(Imu, '/camera/camera/accel/sample', self._accel_cb, imu_qos)
+        self.create_subscription(CameraInfo, '/camera/camera/color/camera_info', self._info_cb, 10)
+        c_sub = message_filters.Subscriber(self, Image, '/camera/camera/color/image_raw')
+        d_sub = message_filters.Subscriber(self, Image, '/camera/camera/aligned_depth_to_color/image_raw')
+        self._sync = message_filters.ApproximateTimeSynchronizer([c_sub, d_sub], queue_size=10, slop=self._slop)
+        self._sync.registerCallback(self._pair_cb)
 
-        # Camera intrinsics — populated from CameraInfo on first message.
-        # Do NOT hardcode these; they vary by device/resolution.
-        self._intrinsics: CameraIntrinsics | None = None
+        self._worker = threading.Thread(target=self._work, daemon=True)
+        self._worker.start()
+        self.get_logger().info(f'D455 interface started; logging to {log_dir}')
 
-        self._prev_time = time.time()   # for FPS display only
-        
-        # # 🔴 ADD THIS: Initialize pandas logger
-        # self._logger = PandasLogger(log_dir="d455_logs")
-        # self._frame_counter = 0
-        self._my_logger = DataLogger(log_dir="d455_logs")
-        
-        sensor_qos = QoSProfile(
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10,
-        )
+    # ------------------------------------------------------------- callbacks (cheap)
+    def _gyro_cb(self, msg):
+        if self._imu_frame is None and msg.header.frame_id:
+            self._imu_frame = msg.header.frame_id
+            self.get_logger().info(f'IMU frame (from gyro msgs): {self._imu_frame}')
+        v = msg.angular_velocity
+        self.pipe.add_gyro(_stamp(msg.header), np.array([v.x, v.y, v.z]))
 
-        self.create_subscription(Image, "/camera/camera/color/image_raw",
-                                 self._rgb_callback, 10)
-        self.create_subscription(Image,
-                                 "/camera/camera/aligned_depth_to_color/image_raw",
-                                 self._depth_callback, 10)
-        self.create_subscription(CameraInfo,
-                                 "/camera/camera/color/camera_info",
-                                 self._camera_info_callback, 10)
-        self.create_subscription(Imu, "/camera/camera/gyro/sample",
-                                 self._gyro_callback, sensor_qos)
-        self.create_subscription(Imu, "/camera/camera/accel/sample",
-                                 self._accel_callback, sensor_qos)
+    def _accel_cb(self, msg):
+        v = msg.linear_acceleration
+        self.pipe.add_accel(_stamp(msg.header), np.array([v.x, v.y, v.z]))
 
-        # print("self =", self)
-        # print("self.get_logger =", self.get_logger)
-        # print("type(self.get_logger()) =", type(self.get_logger()))
-        # self.get_logger().info("D455 Interface started")
-        self.get_logger().info("D455 Interface started with logging")
-        
+    def _info_cb(self, msg):
+        if self.pipe.intrinsics is None:
+            self.pipe.set_intrinsics(msg.k[0], msg.k[4], msg.k[2], msg.k[5])
+            self.get_logger().info(f'intrinsics fx={msg.k[0]:.1f} fy={msg.k[4]:.1f} '
+                                   f'cx={msg.k[2]:.1f} cy={msg.k[5]:.1f} ({msg.width}x{msg.height})')
 
-    # ══════════════════════════════════════════════════════════════════ private:
-    #                              tracking pipeline
+    def _pair_cb(self, color_msg, depth_msg):
+        with self._lock:
+            if self._pending is not None:
+                self.n_skipped += 1          # worker still busy: older pair is dropped
+            self._pending = (color_msg, depth_msg)
+            self.n_pairs += 1
+        self._event.set()
 
-    def _bootstrap(self, gray: np.ndarray):
-        """First frame: detect once, register every keypoint as a new landmark."""
-        keypoints, descriptors = self._orb.detectAndCompute(gray, None)
-        if descriptors is None or len(descriptors) == 0:
-            return
-
-        points, ids = [], []
-        for kp, des in zip(keypoints, descriptors):
-            lm_id = self._lm_mgr.create(des, kp.pt)
-            points.append(kp.pt)
-            ids.append(lm_id)
-
-        self._prev_gray   = gray.copy()
-        self._prev_points = np.array(points, dtype=np.float32).reshape(-1, 1, 2)
-        self._prev_ids    = ids
-
-    def _propagate(self, gray: np.ndarray):
-        """Run KLT on all currently-tracked points; update LandmarkManager."""
-        next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
-            self._prev_gray, gray, self._prev_points, None)
-
-        good_new, good_old = [], []
-        survived_points, survived_ids = [], []
-
-        for i, st in enumerate(status.flatten()):
-            lm_id = self._prev_ids[i]
-            if st == 0:
-                self._lm_mgr.mark_lost(lm_id)
+    # ------------------------------------------------------------- worker thread
+    def _work(self):
+        while self._running:
+            if not self._event.wait(timeout=0.2):
                 continue
+            with self._lock:
+                pair, self._pending = self._pending, None
+                self._event.clear()
+            if pair is None:
+                continue
+            try:
+                self._process(*pair)
+            except Exception as e:                     # keep running, but make it visible
+                self.get_logger().error(f'frame processing failed: {e!r}')
 
-            new_px = tuple(next_pts[i].ravel())
-            self._lm_mgr.mark_tracked(lm_id, new_px)
-
-            good_new.append(next_pts[i])
-            good_old.append(self._prev_points[i])
-            survived_points.append(next_pts[i])
-            survived_ids.append(lm_id)
-
-        good_new = np.array(good_new, dtype=np.float32)
-        good_old = np.array(good_old, dtype=np.float32)
-        survived_points = (np.array(survived_points, dtype=np.float32).reshape(-1, 1, 2)
-                          if survived_points else np.empty((0, 1, 2), dtype=np.float32))
-
-        return good_new, good_old, survived_points, survived_ids
-
-    def _build_exclusion_mask(self, gray: np.ndarray, occupied_pixels: list) -> np.ndarray:
-        mask = np.full(gray.shape, 255, dtype=np.uint8)
-        for x, y in occupied_pixels:
-            cv2.circle(mask, (int(x), int(y)), self.EXCLUSION_RADIUS, 0, -1)
-        return mask
-
-    def _redetect_and_integrate(self, gray: np.ndarray, occupied_pixels: list):
-        mask = self._build_exclusion_mask(gray, occupied_pixels)
-        keypoints, descriptors = self._orb.detectAndCompute(gray, mask)
-        if descriptors is None or len(descriptors) == 0:
-            return [], []
-
-        results = self._lm_mgr.integrate_new_detections(keypoints, descriptors)
-        points = [pixel for (_id, pixel, _is_new) in results]
-        ids    = [_id for (_id, _pixel, _is_new) in results]
-        return points, ids
-
-    # ══════════════════════════════════════════════════════════════════ private:
-    #                              ROS2 callbacks
-
-    def _rgb_callback(self, msg: Image):
-        timestamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-
-        frame = self._bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        if self._prev_gray is None:
-            self._bootstrap(gray)
-            self._prev_image_time = timestamp
+    def _process(self, color_msg, depth_msg):
+        t = _stamp(color_msg.header)
+        # wait (briefly) until IMU has arrived up to this frame's time
+        for _ in range(10):
+            tg, ta = self.pipe.imu_buf.latest_time()
+            if tg is not None and ta is not None and tg >= t and ta >= t - 0.02:
+                break
+            time.sleep(0.005)
+        if self.pipe.R_bc is None:
+            self._lookup_extrinsic(color_msg.header.frame_id)
+        if self._attach_tree and self._viz.T_body_link is None and self._imu_frame:
+            self._lookup_link()
+        img = self._bridge.imgmsg_to_cv2(color_msg, desired_encoding='mono8')
+        depth = self._bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
+        if depth_msg.encoding == '32FC1':
+            depth = (np.nan_to_num(depth) * 1000.0).astype(np.uint16)
+        T = self.pipe.process_frame(t, img, depth)
+        self.n_processed += 1
+        fm = T['frame_measurement']
+        st = self.pipe.observer.state
+        if not rclpy.ok():          # Ctrl-C already shut ROS down: don't publish
             return
-
-        good_new, good_old, survived_points, survived_ids = self._propagate(gray)
-
-        redetected = False
-        if len(survived_ids) < self.MIN_TRACKED_FEATURES:
-            redetected = True
-            occupied = [tuple(pt.ravel()) for pt in survived_points]
-            new_points, new_ids = self._redetect_and_integrate(gray, occupied)
-
-            if new_points:
-                new_points_arr = np.array(new_points, dtype=np.float32).reshape(-1, 1, 2)
-                survived_points = (np.concatenate([survived_points, new_points_arr], axis=0)
-                                   if survived_points.shape[0] > 0 else new_points_arr)
-                survived_ids = survived_ids + new_ids
-
-        self._prev_gray   = gray.copy()
-        self._prev_points = survived_points
-        self._prev_ids    = survived_ids
-
-        # Phase 2: stamp depth + 3D position on every currently tracked landmark
-        if self._latest_depth is not None and self._intrinsics is not None:
-            self._lm_mgr.update_depth(self._latest_depth, self._intrinsics)
-        
-        # print("Depth frame exists:", self._latest_depth is not None)
-        # print("Intrinsics exist:", self._intrinsics is not None)
-
-        self._lm_mgr.prune_stale()
-
-        # Phase 4: pull IMU samples that arrived since the previous image
-        gyro_samples, accel_samples = self._imu_buf.extract_window(self._prev_image_time, timestamp)
-        self._prev_image_time = timestamp
-
-        # Phase 6: assemble the frame measurement and hand it off
-        frame_measurement = self._build_frame_measurement(timestamp, gyro_samples, accel_samples)
-        # self._on_frame_measurement(frame_measurement)
-        self._observer.process(frame_measurement)
-
-        # Logging
+        active_ids = [lm.id for lm in fm.landmarks]
+        info = dict(frame_ms=T['total_ms'], n_active=len(fm.landmarks),
+                    n_tracked=sum(1 for lm in self.pipe.lm_mgr.landmarks.values() if lm.tracked),
+                    skipped=self.n_skipped, imu_gaps=self.pipe.observer.propagator.n_large_gaps)
+        self._viz.publish(color_msg.header.stamp, st, active_ids, info)
+        self._viz.publish_image(color_msg.header.stamp, color_msg.header.frame_id, img,
+                                self.pipe.lm_mgr, active_ids, info)
+        if self._show:
+            vis = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            for lm in fm.landmarks:
+                cv2.circle(vis, (int(lm.pixel[0]), int(lm.pixel[1])), 3, (0, 255, 0), -1)
+            cv2.imshow('li_slam tracks (active)', vis)
+            cv2.waitKey(1)
         now = time.time()
-        fps = 1.0 / max(now - self._prev_time, 1e-6)
-        self._my_logger.log_landmarks(timestamp, self._lm_mgr)
-        self._my_logger.log_frame_summary(
-            timestamp,
-            self._lm_mgr,
-            len(gyro_samples),
-            len(accel_samples),
-            redetected,
-            fps
-        )
-        
-        self._visualize(frame, good_new, good_old, redetected)
-        
+        if now - self._last_report > 5.0:
+            self._last_report = now
+            pr = self.pipe.observer.propagator
+            self.get_logger().info(
+                f'pairs {self.n_pairs}, processed {self.n_processed}, skipped {self.n_skipped} | '
+                f'frame {T["total_ms"]:.0f} ms | active {len(fm.landmarks)} | '
+                f'IMU gaps {pr.n_large_gaps} | x = {np.round(st.x, 3)}')
 
-    def _depth_callback(self, msg: Image):
-        # Phase 2.1: store only, no processing here. Processing happens
-        # lazily in update_depth(), driven by the RGB frame's landmark set.
-        self._latest_depth = self._bridge.imgmsg_to_cv2(
-            msg, desired_encoding='passthrough')
+    def _lookup_extrinsic(self, cam_frame):
+        if self._imu_frame is None:
+            return
+        try:
+            tf = self._tf_buffer.lookup_transform(self._imu_frame, cam_frame, Time())
+        except Exception as e:
+            self._tf_fail = getattr(self, '_tf_fail', 0) + 1
+            if self._tf_fail % 30 == 1:
+                self.get_logger().warn(f'TF {cam_frame} -> {self._imu_frame} not available yet: {e}')
+            if self._fallback == 'identity' and self._tf_fail > 90:
+                self.get_logger().warn('using IDENTITY camera->IMU extrinsic (assumption!)')
+                self.pipe.set_extrinsic(np.eye(3), np.zeros(3))
+            return
+        q, p = tf.transform.rotation, tf.transform.translation
+        R = _quat_to_R(q.x, q.y, q.z, q.w)
+        self.pipe.set_extrinsic(R, [p.x, p.y, p.z])
+        ang = np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))
+        self.get_logger().info(f'camera->IMU extrinsic from TF ({cam_frame} -> {self._imu_frame}): '
+                               f'rotation {ang:.2f} deg, t = {np.round([p.x, p.y, p.z], 4)} m')
 
-        depth_vis = cv2.convertScaleAbs(self._latest_depth, alpha=0.03)
-        cv2.imshow("Depth", depth_vis)
-        cv2.waitKey(1)
-        
-        # print(f"Depth callback: shape={self._latest_depth.shape}")
-        timestamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        self._my_logger.log_depth_frame(timestamp, self._latest_depth)
-        
+    def _lookup_link(self):
+        """camera_link pose in the body (IMU) frame, so TF world->camera_link can be
+        published and the whole RealSense tree follows the estimate in RViz."""
+        try:
+            tf = self._tf_buffer.lookup_transform(self._imu_frame, self._link_frame, Time())
+        except Exception:
+            return
+        q, p = tf.transform.rotation, tf.transform.translation
+        T = np.eye(4)
+        T[:3, :3] = _quat_to_R(q.x, q.y, q.z, q.w)
+        T[:3, 3] = [p.x, p.y, p.z]
+        self._viz.T_body_link = T
+        self.get_logger().info(f'publishing TF {self._viz.world} -> {self._link_frame} '
+                               f'(RealSense TF tree now follows the estimate)')
 
-    def _camera_info_callback(self, msg: CameraInfo):
-        if self._intrinsics is not None:
-            return   # only need to read this once; intrinsics don't change
-        fx, fy = msg.k[0], msg.k[4]
-        cx, cy = msg.k[2], msg.k[5]
-        self._intrinsics = CameraIntrinsics(fx, fy, cx, cy, depth_scale=0.001)
-        self.get_logger().info(
-            f"Camera intrinsics set: fx={fx:.1f} fy={fy:.1f} cx={cx:.1f} cy={cy:.1f}")
-        
+    def shutdown(self):
+        self._running = False
+        self._event.set()
+        self._worker.join(timeout=2.0)
+        print(f'[d455_interface] pairs {self.n_pairs}, processed {self.n_processed}, skipped {self.n_skipped}')
+        self.pipe.close()
 
-    def _gyro_callback(self, msg: Imu):
-        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        gyro = np.array([msg.angular_velocity.x,
-                         msg.angular_velocity.y,
-                         msg.angular_velocity.z], dtype=np.float64)
-        self._imu_buf.add_gyro(t, gyro)
-        # print(f"Gyro callback: t={t:.6f}, gyro={gyro}")
-        self._my_logger.log_gyro(t, gyro)
-        
-
-    def _accel_callback(self, msg: Imu):
-        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        accel = np.array([msg.linear_acceleration.x,
-                          msg.linear_acceleration.y,
-                          msg.linear_acceleration.z], dtype=np.float64)
-        self._imu_buf.add_accel(t, accel)
-        # print(f"Accel callback: t={t:.6f}, accel={accel}")
-        self._my_logger.log_accel(t, accel)
-
-    # ══════════════════════════════════════════════════════════════════ private:
-    #                       Phase 6 — FrameMeasurement assembly
-
-    def _build_frame_measurement(self, timestamp: float,
-                                  gyro_samples: list, accel_samples: list
-                                 ) -> FrameMeasurement:
-        active_landmarks = self._lm_mgr.get_active_landmarks()
-
-        landmark_measurements = [
-            LandmarkMeasurement(
-                id=lm.id,
-                pixel=lm.pixel,
-                descriptor=lm.descriptor,
-                depth=lm.depth,
-                position_camera=lm.position_camera,
-                track_age=lm.track_age,
-                confidence=lm.descriptor_quality,
-            )
-            for lm in active_landmarks
-        ]
-
-        return FrameMeasurement(
-            timestamp=timestamp,
-            landmarks=landmark_measurements,
-            gyro_samples=[(s.timestamp, s.value) for s in gyro_samples],
-            accel_samples=[(s.timestamp, s.value) for s in accel_samples],
-            camera_intrinsics=self._intrinsics,
-        )
-
-    def _on_frame_measurement(self, fm: FrameMeasurement):
-        """
-        Hand-off point to the observer backend. Currently a no-op /
-        logging stub — Phase 7+ will replace this with a call into
-        observer/observer_state.py + observer_propagation.py +
-        observer_correction.py.
-
-        Deliberately kept as a single method so wiring in the real
-        observer later is a one-line change here, not a refactor of
-        the frontend.
-        """
-        # # 🔴 ADD THIS: Log frame to pandas DataFrames
-        # self._frame_counter += 1
-        # self._logger.log_frame(self._frame_counter, fm, self._observer_state)
-        
-        # # Print occasional summary to console
-        # if self._frame_counter % 10 == 0:
-        #     self.get_logger().info(
-        #         f"Frame {self._frame_counter}: {len(fm.landmarks)} landmarks, "
-        #         f"pos=({self._observer_state.x[0]:.2f}, "
-        #         f"{self._observer_state.x[1]:.2f}, "
-        #         f"{self._observer_state.x[2]:.2f})"
-        #     )
-        pass  # TODO(Phase 7): self._observer.process(fm)
-
-    # ══════════════════════════════════════════════════════════════════ private:
-    #                              visualisation
-
-    def _visualize(self, frame: np.ndarray,
-                   good_new: np.ndarray, good_old: np.ndarray,
-                   redetected: bool):
-        vis = frame.copy()
-
-        if good_new is not None and len(good_new) > 0:
-            for new, old in zip(good_new, good_old):
-                x_new, y_new = new.ravel()
-                x_old, y_old = old.ravel()
-                cv2.line(vis, (int(x_old), int(y_old)), (int(x_new), int(y_new)),
-                         (0, 255, 0), 1)
-                cv2.circle(vis, (int(x_new), int(y_new)), 3, (0, 0, 255), -1)
-
-        now = time.time()
-        fps = 1.0 / max(now - self._prev_time, 1e-6)
-        self._prev_time = now
-
-        label = "REDETECTING" if redetected else f"Tracked: {len(good_new)}"
-        color = (0, 0, 255) if redetected else (0, 255, 0)
-        cv2.putText(vis, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
-        cv2.putText(vis, f"FPS: {fps:.1f}", (20, 80),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 0, 0), 2)
-        cv2.putText(vis,
-                    f"Landmarks total: {len(self._lm_mgr.landmarks)}  "
-                    f"active: {self._lm_mgr.active_count()}",
-                    (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 0), 2)
-
-        cv2.imshow("ORB Features", vis)
-        cv2.waitKey(1)
-    
-    # 🔴 ADD THIS: Clean shutdown to save CSV files
-    def destroy_node(self):
-        """Save all logged data before shutting down."""
-        if hasattr(self, '_my_logger'):
-            self._my_logger.close()
-        if hasattr(self, '_observer'):
-            from li_slam.observer.observer_diagnostics import plot_diagnostics
-            self._observer.save_diagnostics("d455_logs/li_slam_diag.npz")
-            plot_diagnostics(self._observer.diag, self._observer.state,
-                            save_dir="d455_logs", show=False)
-        super().destroy_node()
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Entry point
-# ──────────────────────────────────────────────────────────────────────────────
 
 def main():
     rclpy.init()
     node = D455Interface()
-    # rclpy.spin(node)
-    # node.destroy_node()
-    # rclpy.shutdown()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        node.get_logger().info("Shutting down...")
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
     finally:
+        node.shutdown()
         node.destroy_node()
-        rclpy.shutdown()
-
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

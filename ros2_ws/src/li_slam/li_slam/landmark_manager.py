@@ -172,12 +172,19 @@ class LandmarkManager:
     MATCH_DISTANCE_THRESH = 64       # Hamming distance gate (ORB, 0-256)
     REID_SEARCH_RADIUS    = 30.0     # px — spatial gate for re-identification
     STALE_TIMEOUT         = 60.0      # s  — prune a lost landmark after this long
+                                      # (pipeline sets it from the 'stale_timeout'
+                                      # parameter; 10 s live keeps the map bounded)
     MIN_TRACK_AGE_ACTIVE  = 2        # frames — require at least this much
                                       # history before reporting to the
                                       # observer, to suppress one-frame
                                       # detection noise
 
     def __init__(self):
+        # FIX (Nov 2026): 'now' is the current FRAME timestamp (set by the
+        # pipeline every frame), not wall-clock time.time(). Offline bag
+        # processing runs faster/slower than real time, and the stale timeout
+        # must be in sensor time. Falls back to time.time() if never set.
+        self.now = None
         self.landmarks: dict = {}
         self._next_id:  int = 0
         self._matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
@@ -185,8 +192,12 @@ class LandmarkManager:
     # ------------------------------------------------------------------ public:
     #                          creation / tracking lifecycle
 
+    def _clock(self):
+        return self.now if self.now is not None else time.time()
+
     def create(self, descriptor: np.ndarray, pixel: tuple) -> int:
         lm = Landmark(self._next_id, descriptor, pixel)
+        lm.last_seen = self._clock()
         self.landmarks[self._next_id] = lm
         lm_id = self._next_id
         self._next_id += 1
@@ -201,7 +212,7 @@ class LandmarkManager:
         lm.track_age       += 1
         lm.num_observations += 1
         lm.tracked           = True
-        lm.last_seen         = time.time()
+        lm.last_seen         = self._clock()
 
     def mark_lost(self, landmark_id: int):
         """Called when KLT drops a previously-tracked landmark."""
@@ -262,7 +273,7 @@ class LandmarkManager:
                 lm.pixel               = kp.pt
                 lm.tracked              = True
                 lm.num_observations    += 1
-                lm.last_seen            = time.time()
+                lm.last_seen            = self._clock()
                 lm.descriptor_quality   = self._estimate_quality(m.distance)
                 claimed_landmark_ids.add(lm_id)
                 results.append((lm_id, kp.pt, False))
@@ -275,48 +286,72 @@ class LandmarkManager:
     # ------------------------------------------------------------------ public:
     #                          Phase 2 — depth integration
 
+    # FIX (Nov 2026): depth gating. A single depth pixel at a KLT corner is
+    # often on an object edge, where aligned depth mixes foreground and
+    # background (metre-scale jumps). We take the median of a small patch,
+    # require most of the patch to be valid and consistent, and keep depths
+    # in a range. All values are first guesses, to be tuned on your data.
+    DEPTH_MIN_M          = 0.3
+    DEPTH_MAX_M          = 4.5    # same gate as the EuRoC front-end
+    DEPTH_PATCH_RADIUS   = 2      # 5x5 patch
+    DEPTH_MIN_VALID_FRAC = 0.6
+    DEPTH_MAX_REL_SPREAD = 0.05   # (p90 - p10) / median
+
+    def deactivate_all(self):
+        """No depth frame matches this RGB frame: report no 3D measurements
+        rather than re-sending last frame's (stale) positions."""
+        for lm in self.landmarks.values():
+            lm.active = False
+            lm.valid_depth = False
+
     def update_depth(self, depth_image: np.ndarray,
                       intrinsics: CameraIntrinsics):
         """
-        Stamp every currently-tracked landmark with depth and 3D camera-
-        frame position. Call this once per frame, after `_propagate()`
-        but before reporting active landmarks to the observer.
-
-        depth_image : raw depth frame (same convention as the camera
-                      driver publishes — typically uint16 mm for D455)
-        intrinsics  : CameraIntrinsics for back-projection
-
-        A landmark whose pixel falls outside the depth image bounds, or
-        whose raw depth value is 0 (D455's "invalid" sentinel), is marked
-        valid_depth=False and active=False — it still exists and is still
-        tracked, it's just not usable as a 3D measurement this frame.
+        Stamp every currently-tracked landmark with depth and 3D camera-frame
+        position (median of a small patch, see DEPTH_* gates above).
+        FIX (Nov 2026): vectorised over all landmarks at once (was a Python loop
+        with per-landmark numpy calls, ~20 ms/frame for 500 landmarks).
+        Landmarks failing a gate get valid_depth=False / active=False; they
+        stay tracked.
         """
+        lms = [lm for lm in self.landmarks.values() if lm.tracked]
+        if not lms:
+            return
         h, w = depth_image.shape[:2]
-
-        for lm in self.landmarks.values():
-            if not lm.tracked:
-                continue
-            # print(lm.pixel)
-
-            u, v = lm.pixel
-            ui, vi = int(round(u)), int(round(v))
-            # print(ui, vi)
-
-            if not (0 <= ui < w and 0 <= vi < h):
+        uv = np.array([lm.pixel for lm in lms], dtype=np.float64)
+        ui = np.rint(uv[:, 0]).astype(int); vi = np.rint(uv[:, 1]).astype(int)
+        inside = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h)
+        r = self.DEPTH_PATCH_RADIUS
+        off = np.arange(-r, r + 1)
+        U = np.clip(ui[:, None, None] + off[None, None, :], 0, w - 1)
+        V = np.clip(vi[:, None, None] + off[None, :, None], 0, h - 1)
+        P = depth_image[V, U].reshape(len(lms), -1).astype(np.float64)      # (N, 25)
+        n_valid = np.sum(P > 0, axis=1)
+        ok = inside & (n_valid >= self.DEPTH_MIN_VALID_FRAC * P.shape[1])
+        # order statistics of the valid pixels via one small sort (zeros -> +inf
+        # go to the end); ~20x faster than nanmedian/nanpercentile
+        P[P <= 0] = np.inf
+        P.sort(axis=1)
+        nv = np.maximum(n_valid, 1)
+        rows = np.arange(len(lms))
+        med = 0.5 * (P[rows, (nv - 1) // 2] + P[rows, nv // 2])
+        p10 = P[rows, np.floor(0.1 * (nv - 1)).astype(int)]
+        p90 = P[rows, np.ceil(0.9 * (nv - 1)).astype(int)]
+        med = np.where(n_valid > 0, med, np.nan)
+        with np.errstate(invalid='ignore'):
+            z = med * intrinsics.depth_scale
+        ok &= np.isfinite(z) & (z > self.DEPTH_MIN_M) & (z < self.DEPTH_MAX_M)
+        with np.errstate(invalid='ignore'):
+            ok &= (p90 - p10) <= self.DEPTH_MAX_REL_SPREAD * med
+        x = (uv[:, 0] - intrinsics.cx) * z / intrinsics.fx
+        y = (uv[:, 1] - intrinsics.cy) * z / intrinsics.fy
+        for k, lm in enumerate(lms):
+            if not ok[k]:
                 lm.valid_depth = False
                 lm.active = False
                 continue
-
-            raw_depth = depth_image[vi, ui]
-            if raw_depth == 0:
-                lm.valid_depth = False
-                lm.active = False
-                continue
-            # print(raw_depth)
-
-            x, y, z = intrinsics.backproject(u, v, float(raw_depth))
-            lm.depth = z
-            lm.position_camera = np.array([x, y, z], dtype=np.float32)
+            lm.depth = float(z[k])
+            lm.position_camera = np.array([x[k], y[k], z[k]], dtype=np.float32)
             lm.valid_depth = True
             lm.active = lm.track_age >= self.MIN_TRACK_AGE_ACTIVE
 
@@ -325,7 +360,7 @@ class LandmarkManager:
 
     def prune_stale(self):
         """Drop landmarks that have been lost (untracked) for too long."""
-        now = time.time()
+        now = self._clock()
         stale = [lid for lid, lm in self.landmarks.items()
                  if not lm.tracked and (now - lm.last_seen) > self.STALE_TIMEOUT]
         for lid in stale:
